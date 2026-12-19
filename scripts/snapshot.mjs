@@ -20,7 +20,16 @@ const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const txt = (page, sel) => page.evaluate(s => { const el = document.querySelector(s); return el ? el.innerText.replace(/\s+/g, ' ').trim() : null; }, sel);
 const rows = (page, sel, n) => page.evaluate(([s, k]) => [...document.querySelectorAll(s)].slice(0, k).map(r => [...r.children].map(c => c.innerText.replace(/\s+/g, ' ').trim())), [sel, n]);
 const SCALE = +process.env.WAIT_SCALE || 1;   // tests pass WAIT_SCALE=0.01 to shorten every wait
-const waitFor = async (page, fn, ms, label) => { try { await page.waitForFunction(fn, null, { timeout: ms * SCALE }); return true; } catch (e) { log('timeout waiting for', label); return false; } };
+// Whole-run time budget. The per-page waits below add up to more than an hour in the worst case, and the files are only
+// written at the end, so on 2026-12-14 one slow run hit the job's timeout and lost everything it had already captured.
+// Every wait is now capped by what is left of this budget; a page that does not fit is recorded as an error and the rest
+// is still written. The script itself ends within about 2 minutes of the budget; the step timeout in snapshot.yml allows 5.
+const BUDGET = (+process.env.BUDGET_MIN || 45) * 60e3;
+const left = () => BUDGET - (Date.now() - now);
+const withDeadline = (p, ms, label) => { let t; return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(label + ': time budget exceeded')), ms); })]).finally(() => clearTimeout(t)); };
+const waitFor = async (page, fn, ms, label) => { try { await page.waitForFunction(fn, null, { timeout: Math.max(1, Math.min(ms * SCALE, left())) }); return true; } catch (e) { log('timeout waiting for', label); return false; } };
+// closing runs in the background, so a page that will not close cannot cost the data already read from it
+const closePage = page => withDeadline(page.close(), 15e3, 'page close').catch(e => log(e.message));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const out = { taken: now, takenIso: new Date(now).toISOString(), site: BASE, pages: {} };
 
@@ -102,7 +111,7 @@ async function snapCopy() {
       d.fillsArchive = { file: f, bytes: txt.length };
     }
   } catch (e) { log('fills archive skipped:', e.message); }
-  await page.close(); return d;
+  closePage(page); return d;
 }
 
 /* ---------------- Signal Desk ---------------- */
@@ -132,7 +141,7 @@ async function snapSignals() {
   });
   d.banner = await page.evaluate(() => ((document.getElementById('errBanner') || {}).textContent || '').trim().slice(0, 300) || null);
   d.loadMs = Date.now() - t0; d.pageErrors = errs.slice(0, 5);
-  await page.close(); return d;
+  closePage(page); return d;
 }
 
 /* ---------------- REKT Lab ---------------- */
@@ -164,7 +173,7 @@ async function snapRekt() {
   });
   d.banner = await page.evaluate(() => ((document.getElementById('errBanner') || {}).textContent || '').trim().slice(0, 300) || null);
   d.loadMs = Date.now() - t0; d.pageErrors = errs.slice(0, 5);
-  await page.close(); return d;
+  closePage(page); return d;
 }
 
 /* ---------------- tradooor.rekt.com · REKT's own live game (control group) ---------------- */
@@ -216,7 +225,7 @@ async function snapTradooor() {
   });
   const r = { ...d.board, loadMs: Date.now() - t0 };
   r._fills = d.fills;                                // split out by the writer below, not kept in tradooor.json
-  await page.close(); return r;
+  closePage(page); return r;
 }
 
 // Order matters twice over, and the two constraints pull against each other.
@@ -238,7 +247,7 @@ const ONLY = (process.env.ONLY || '').split(',').map(s => s.trim()).filter(Boole
    75 s cooldown that already protects Signal Desk from Copy Desk's own sync. */
 if (!ONLY.length && new Date(now).getUTCDay() === 1) {
   try {
-    const res = await buildRoster(mondayOf(now), { log });
+    const res = await buildRoster(mondayOf(now), { log, signal: AbortSignal.timeout(12 * 60e3) });   // normally ~8 min
     if (res) { log('roster frozen', res.file, res.roster.traders.length, 'traders'); out.rosterFrozen = res.file;
       // The build just spent ~300 Hyperliquid calls from this IP. The first Monday run (2026-09-14 16:24) went
       // straight into Copy Desk's sync and 29 of 86 REST gap-fills came back 429 -- partial tape, no archive.
@@ -248,11 +257,14 @@ if (!ONLY.length && new Date(now).getUTCDay() === 1) {
 }
 for (const [name, fn] of [['copy', snapCopy], ['signals', snapSignals], ['rekt', snapRekt], ['tradooor', snapTradooor]]) {
   if (ONLY.length && !ONLY.includes(name)) continue;
-  if (name === 'signals') { log('cooldown 75s to clear the Hyperliquid rate window'); await new Promise(r => setTimeout(r, 75e3)); }
-  try { log('snapshot', name); out.pages[name] = await fn(); log(name, 'ok in', out.pages[name].loadMs, 'ms'); }
+  const cool = name === 'signals' ? 75e3 : 0;
+  if (left() < cool + 30e3) { log(name, 'SKIPPED, time budget used up'); out.pages[name] = { error: 'skipped: time budget used up' }; continue; }
+  if (cool) { log('cooldown 75s to clear the Hyperliquid rate window'); await sleep(cool); }
+  // the extra minute lets a page whose waits were cut short still hand over what it has
+  try { log('snapshot', name); out.pages[name] = await withDeadline(fn(), left() + 60e3, name); log(name, 'ok in', out.pages[name].loadMs, 'ms'); }
   catch (e) { log(name, 'FAILED', e.message); out.pages[name] = { error: String(e.message).slice(0, 300) }; }
 }
-await browser.close();
+await withDeadline(browser.close(), 30e3, 'browser close').catch(e => log(e.message));
 
 /* ---------------- write files ---------------- */
 const write = (f, obj) => { const s = JSON.stringify(obj); writeFileSync(`${OUT}/${f}`, s); log('wrote', f, s.length, 'bytes'); };
@@ -304,3 +316,4 @@ hist.push({
 hist = hist.filter(h => h.t >= now - 14 * DAY);
 write('history.json', hist);
 log('done');
+process.exit(0);   // a page abandoned at its deadline must not keep the process alive

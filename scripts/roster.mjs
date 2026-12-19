@@ -89,7 +89,9 @@ async function fills30(addr, now, fetchFn, pace) {
  * (userFillsByTime carries weight 20 against a 1,200/min budget, and this runs ahead of Copy Desk's own sync).
  */
 export async function buildRoster(mondayIso, deps = {}) {
-  const fetchFn = deps.fetch || globalThis.fetch, pace = deps.pace ?? 1100, log = deps.log || (() => {}), now = deps.now || Date.now();
+  const { signal } = deps;                                       // aborted = stop calling Hyperliquid and never write the file
+  const rawFetch = deps.fetch || globalThis.fetch, fetchFn = (u, o) => rawFetch(u, { ...o, signal });
+  const pace = deps.pace ?? 1100, log = deps.log || (() => {}), now = deps.now || Date.now();
   const file = `data/copy-roster-${mondayIso}.json`;
   if (!deps.force && existsSync(file)) return null;
   const r = await fetchFn(LB_URL); if (!r.ok) throw new Error('leaderboard HTTP ' + r.status);
@@ -99,6 +101,7 @@ export async function buildRoster(mondayIso, deps = {}) {
   if (picked.length < 50) throw new Error('roster: only ' + picked.length + ' addresses passed the filter — refusing to freeze a thin roster');
   const traders = [];
   for (const t of picked) {
+    signal?.throwIfAborted();
     let f = { nFills30: null, nClose30: null, win30: null, rpnl30: null, fee30: null, lastFill: null, firstFillKnown: null, coins: [] };
     let s = { nPos: null, posNotional: null, lev: null, mm: null };
     try { f = summariseFills(await fills30(t.a, now, fetchFn, pace)); } catch (e) { log('roster: fills failed', t.a.slice(0, 10), e.message); }
@@ -107,6 +110,7 @@ export async function buildRoster(mondayIso, deps = {}) {
     await sleep(pace);
     traders.push({ ...t, ...f, ...s });
   }
+  signal?.throwIfAborted();
   const roster = { frozen: now, source: 'hyperliquid leaderboard · filter av>=20k, 30d vlm>=1M, 30d pnl>0 · sort 30d roi · built by scripts/roster.mjs', roiScale: 1, filter: deps.filter || FILTER, traders };
   if (!deps.dryRun) writeFileSync(file, JSON.stringify(roster));
   return { file, roster };
