@@ -19,20 +19,25 @@ concurrency:
 jobs:
   snapshot:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 70          # above the sum of the step limits below, so a slow step never takes the commit with it
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 3
       - uses: actions/setup-node@v4
+        timeout-minutes: 3
         with:
           node-version: '20'
       - name: Install Playwright
+        timeout-minutes: 8
         run: |
           npm init -y >/dev/null
           npm install --no-audit --no-fund playwright@1.49.1
           npx playwright install --with-deps chromium
       - name: Take snapshot
+        timeout-minutes: 50      # BUDGET in scripts/snapshot.mjs is 45
         run: node scripts/snapshot.mjs
       - name: Commit snapshot
+        timeout-minutes: 5
         run: |
           git config user.name  'snapshot-bot'
           git config user.email 'snapshot-bot@users.noreply.github.com'
@@ -41,4 +46,5 @@ jobs:
           git add data
           if git diff --cached --quiet; then echo 'nothing changed'; exit 0; fi
           git commit -m "snapshot $(date -u +'%Y-%m-%d %H:%M') UTC [skip ci]"
-          for i in 1 2 3; do git push && break; git pull --rebase && sleep 5; done
+          for i in 1 2 3; do git push && exit 0; git pull --rebase || true; sleep 5; done
+          echo 'push failed three times'; exit 1
